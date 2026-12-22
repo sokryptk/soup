@@ -1,0 +1,595 @@
+#!/usr/bin/python3
+"""pinpoint - point at anything on screen, say what's wrong, paste it to Claude.
+
+Freezes the focused monitor. Click or drag to mark spots, type a note for each,
+press Enter. The clipboard then holds one block of text: your notes plus the
+path of a marked-up screenshot.
+
+Needs Hyprland, grim, wl-copy, GTK 4 and gtk4-layer-shell. If the marks are on
+an Android emulator, the picture comes from the device at full resolution.
+"""
+
+import ctypes
+import fcntl
+import io
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+OUT_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "pinpoint")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+LAYER_LIB = "libgtk4-layer-shell.so"
+CLICK_SLOP = 6          # logical px: shorter drags count as a click
+ACCENT = (1.0, 0.16, 0.42)
+
+
+# ---------- screen and windows ----------
+
+def hypr(what):
+    """Ask Hyprland over its socket (no process to spawn), or through hyprctl."""
+    path = os.path.join(RUNTIME, "hypr", os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "-"), ".socket.sock")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            s.connect(path)
+            s.sendall(b"j/" + what.encode())
+            return json.loads(b"".join(iter(lambda: s.recv(65536), b"")))
+    except (OSError, ValueError):
+        return json.loads(subprocess.run(["hyprctl", what, "-j"], capture_output=True, timeout=2).stdout)
+
+
+class Shot:
+    """The frozen screen. Raw pixels are enough to show it; PIL loads later."""
+
+    def __init__(self, output):
+        self.proc = subprocess.Popen(["grim", "-t", "ppm", "-o", output, "-"], stdout=subprocess.PIPE)
+
+    def finish(self):
+        data = self.proc.communicate(timeout=10)[0]
+        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+        if not head:
+            raise RuntimeError("grim could not capture the screen")
+        self.width, self.height = int(head[1]), int(head[2])
+        self.pixels = data[head.end():]
+
+    def image(self):
+        from PIL import Image
+        return Image.frombytes("RGB", (self.width, self.height), self.pixels)
+
+
+def focused_monitor():
+    mon = next(m for m in hypr("monitors") if m["focused"])
+    w, h = mon["width"], mon["height"]
+    if mon.get("transform", 0) % 2:
+        w, h = h, w
+    mon["lw"], mon["lh"] = w / mon["scale"], h / mon["scale"]
+    return mon
+
+
+def visible_windows(mon):
+    """Windows on this monitor, topmost first, with monitor-local geometry."""
+    # By name: Hyprland leaves out the id of special workspaces.
+    shown = {mon["activeWorkspace"]["name"]: 1}
+    if mon["specialWorkspace"].get("name"):
+        shown[mon["specialWorkspace"]["name"]] = 0
+    wins = []
+    for c in hypr("clients"):
+        ws = c["workspace"]["name"]
+        if not c["mapped"] or c["hidden"] or c.get("monitor") != mon["id"]:
+            continue
+        if ws not in shown and not c.get("pinned"):
+            continue
+        wins.append({
+            "class": c["class"], "title": c["title"],
+            "rect": (c["at"][0] - mon["x"], c["at"][1] - mon["y"], *c["size"]),
+            "order": (shown.get(ws, 1), not c.get("pinned"), not c.get("fullscreen"),
+                      not c["floating"], c["focusHistoryID"]),
+        })
+    return sorted(wins, key=lambda w: w["order"])
+
+
+def window_at(wins, x, y):
+    for w in wins:
+        wx, wy, ww, wh = w["rect"]
+        if wx <= x < wx + ww and wy <= y < wy + wh:
+            return w
+    return None
+
+
+# ---------- Android emulator ----------
+
+def adb_exec(serial, command, timeout):
+    """Run a command on a device through the adb server that is already running.
+
+    Speaks to the server directly: a different adb binary could restart it and
+    drop everyone else's connections.
+    """
+    port = int(os.environ.get("ANDROID_ADB_SERVER_PORT", 5037))
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        for request in (f"host:transport:{serial}", f"exec:{command}"):
+            s.sendall(f"{len(request):04x}{request}".encode())
+            if s.recv(4, socket.MSG_WAITALL) != b"OKAY":
+                raise RuntimeError(f"adb refused {request}")
+        return b"".join(iter(lambda: s.recv(1 << 18), b""))
+
+
+class Device(threading.Thread):
+    """Grabs an emulator's real screen in the background."""
+
+    def __init__(self, serial):
+        super().__init__(daemon=True)
+        self.serial, self.image, self.density = serial, None, None
+
+    def run(self):
+        try:
+            from PIL import Image
+            png = adb_exec(self.serial, "screencap -p", 8)
+            image = Image.open(io.BytesIO(png)).convert("RGB")
+            found = re.findall(r"density: (\d+)", adb_exec(self.serial, "wm density", 4).decode())
+            self.density = int(found[-1]) if found else None
+            self.image = image
+        except Exception as e:
+            print(f"pinpoint: no device screenshot: {e}", file=sys.stderr)
+
+
+def device_for(wins):
+    for w in wins:
+        m = re.search(r":(\d{4,5})$", w["title"]) if w["class"] == "Emulator" else None
+        if m:
+            d = Device(f"emulator-{m.group(1)}")
+            d.window = w
+            d.start()
+            return d
+    return None
+
+
+def align(window, device):
+    """Where the device screen sits inside its window: (x, y, scale), or None.
+
+    The emulator draws a bezel around the screen, so compare the two pictures at
+    a few thousand points for many sizes and offsets and keep the best match.
+    """
+    import numpy as np
+    win = np.asarray(window.convert("L"), dtype=np.float32)
+    wh, ww = win.shape
+    dw, dh = device.size
+    rng = np.random.default_rng(1)
+    # Keep clear of the rounded corners.
+    fx, fy = rng.uniform(0.04, 0.96, 3000), rng.uniform(0.06, 0.94, 3000)
+
+    grey = device.convert("L")
+    # Shrink once up front; the search only ever needs window-sized copies.
+    grey = grey.reduce(max(1, int(dh / wh / 1.5)))
+
+    def score(s, xs, ys, small, n):
+        px, py = fx[:n] * dw * s, fy[:n] * dh * s
+        gx = (px[None, :] + xs[:, None]).round().astype(int)
+        gy = (py[None, :] + ys[:, None]).round().astype(int)
+        ref = small[np.clip(py.round().astype(int), 0, small.shape[0] - 1),
+                    np.clip(px.round().astype(int), 0, small.shape[1] - 1)]
+        got = win[np.clip(gy, 0, wh - 1), np.clip(gx, 0, ww - 1)]
+        return np.minimum(np.abs(got - ref), 60).mean(axis=1)
+
+    def search(scales, spots, n):
+        best = (1e9, 0, 0, 0)
+        for s in scales:
+            small = np.asarray(grey.resize((max(1, round(dw * s)), max(1, round(dh * s)))),
+                               dtype=np.float32)
+            xs, ys = spots(s)
+            if len(xs) == 0:
+                continue
+            sc = score(s, xs, ys, small, n)
+            i = int(sc.argmin())
+            if sc[i] < best[0]:
+                best = (float(sc[i]), float(xs[i]), float(ys[i]), s)
+        return best
+
+    def grid(xr, yr):
+        a, b = np.meshgrid(xr, yr)
+        return a.ravel().astype(np.float32), b.ravel().astype(np.float32)
+
+    fit = min(ww / dw, wh / dh)
+    coarse = search(np.linspace(0.86, 1.0, 29) * fit,
+                    lambda s: grid(np.arange(0, ww - dw * s + 1, 3), np.arange(0, wh - dh * s + 1, 3)), 700)
+    _, x, y, s = coarse
+    if not s:
+        return None
+    best = search(np.linspace(0.994, 1.006, 13) * s,
+                  lambda _: grid(np.arange(x - 4, x + 5), np.arange(y - 4, y + 5)), 3000)
+    if best[0] > 14:        # the screens differ: something moved, or no match
+        return None
+    return best[1], best[2], float(best[3])
+
+
+# ---------- drawing (shared by the overlay and the saved picture) ----------
+
+def badge_centre(shape, u, bounds):
+    x, y, w, h = shape
+    r = 11 * u
+    cx, cy = (x, y) if w or h else (x - 17 * u, y - 17 * u)
+    bw, bh = bounds
+    return min(max(cx, r + 2 * u), bw - r - 2 * u), min(max(cy, r + 2 * u), bh - r - 2 * u)
+
+
+def draw_mark(cr, n, shape, u, bounds):
+    """shape is (x, y, w, h); w = h = 0 is a point. u is the size of one unit."""
+    import cairo
+    x, y, w, h = shape
+
+    def outline():
+        cr.new_path()
+        if w or h:
+            r = min(6 * u, w / 2, h / 2)
+            cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+            cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+            cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+            cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+            cr.close_path()
+        else:
+            cr.arc(x, y, 12 * u, 0, 2 * math.pi)
+
+    for width, colour in ((5.5, (1, 1, 1)), (2.8, ACCENT)):
+        outline()
+        cr.set_source_rgb(*colour)
+        cr.set_line_width(width * u)
+        cr.stroke()
+
+    cx, cy = badge_centre(shape, u, bounds)
+    for r, colour in ((11, (1, 1, 1)), (9.2, ACCENT)):
+        cr.new_path()
+        cr.arc(cx, cy, r * u, 0, 2 * math.pi)
+        cr.set_source_rgb(*colour)
+        cr.fill()
+    cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(12 * u)
+    e = cr.text_extents(str(n))
+    cr.move_to(cx - e.width / 2 - e.x_bearing, cy - e.height / 2 - e.y_bearing)
+    cr.set_source_rgb(1, 1, 1)
+    cr.show_text(str(n))
+    cr.new_path()
+
+
+def annotate(image, shapes, u):
+    """Return a copy of a PIL image with numbered marks drawn on it."""
+    import cairo
+    from PIL import Image
+    w, h = image.size
+    buf = bytearray(image.convert("RGBA").tobytes("raw", "BGRA"))
+    surface = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, w, h, w * 4)
+    cr = cairo.Context(surface)
+    for n, shape in shapes:
+        draw_mark(cr, n, shape, u, (w, h))
+    surface.flush()
+    return Image.frombuffer("RGB", (w, h), bytes(buf), "raw", "BGRX", 0, 1)
+
+
+# ---------- result ----------
+
+def where(shape):
+    x, y, w, h = (round(v) for v in shape)
+    return f"box ({x}, {y}) to ({x + w}, {y + h})" if w or h else f"point ({x}, {y})"
+
+
+def build(shot, mon, wins, device, pins):
+    """Pick the best picture for the marks. Returns (PIL image, clipboard text).
+
+    pins is [(shape in monitor-local logical px, note)].
+    """
+    scale = shot.width / mon["lw"]
+    owners = [window_at(wins, s[0] + s[2] / 2, s[1] + s[3] / 2) for s, _ in pins]
+    owner = owners[0] if owners[0] and all(o is owners[0] for o in owners) else None
+    numbered = list(enumerate(pins, 1))
+    source, unit = "", ""
+
+    if owner:
+        wx, wy, ww, wh = owner["rect"]
+        # Whole window, plus any part of a mark that sticks out, within the monitor.
+        x0 = max(0, min(wx, *(s[0] for s, _ in pins)))
+        y0 = max(0, min(wy, *(s[1] for s, _ in pins)))
+        x1 = min(mon["lw"], max(wx + ww, *(s[0] + s[2] for s, _ in pins)))
+        y1 = min(mon["lh"], max(wy + wh, *(s[1] + s[3] for s, _ in pins)))
+    else:
+        x0, y0, x1, y1 = 0, 0, mon["lw"], mon["lh"]
+    image = shot.crop(tuple(round(v * scale) for v in (x0, y0, x1, y1)))
+    shapes = [(n, ((s[0] - x0) * scale, (s[1] - y0) * scale, s[2] * scale, s[3] * scale))
+              for n, (s, _) in numbered]
+    u = scale
+
+    if device and owner is device.window:
+        device.join(timeout=6)
+        fit = None
+        if device.image:
+            try:
+                wx, wy, ww, wh = owner["rect"]
+                view = shot.crop(tuple(round(v * scale) for v in (wx, wy, wx + ww, wy + wh)))
+                fit = align(view, device.image)
+            except Exception as e:
+                print(f"pinpoint: could not line up the device screen: {e}", file=sys.stderr)
+        if fit:
+            fx, fy, fs = fit
+            dw, dh = device.image.size
+            moved = [(n, (((s[0] - wx) * scale - fx) / fs, ((s[1] - wy) * scale - fy) / fs,
+                          s[2] * scale / fs, s[3] * scale / fs)) for n, (s, _) in numbered]
+            # A mark on the bezel or beside it only makes sense on the window picture.
+            if all(-4 <= x and -4 <= y and x + w <= dw + 4 and y + h <= dh + 4 for _, (x, y, w, h) in moved):
+                image, shapes, u = device.image, moved, scale / fs
+                source = f" ({device.serial}, captured from the device)"
+                if device.density:
+                    unit = f", {device.density / 160:g} px per dp"
+
+    if owner:
+        name = " ".join(owner["title"].split()) or owner["class"]
+        target = f'"{name}"{source}'
+    else:
+        target = "my screen"
+    os.makedirs(OUT_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(OUT_DIR, time.strftime("%Y%m%d-%H%M%S") + ".png")
+    lines = [f"Feedback on {target}. Look at the marked-up screenshot first:", path, ""]
+    for (n, shape), (_, note), o in zip(shapes, pins, owners):
+        note = note.replace("\n", "\n   ")
+        spot = where(shape)
+        if not owner and o:
+            spot += f' in "{" ".join(o["title"].split()) or o["class"]}"'
+        lines.append(f"{n}. {note or '(see mark)'}  [{spot}]")
+    lines += ["", f"(Positions are pixels in the {image.width}x{image.height} screenshot{unit}.)"]
+    return annotate(image, shapes, u), path, "\n".join(lines)
+
+
+def deliver(image, path, text):
+    image.save(path, compress_level=4)
+    os.chmod(path, 0o600)
+    subprocess.run(["wl-copy", "--type", "text/plain;charset=utf-8"], input=text.encode(),
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=5)
+
+
+def notify(title, body, icon=None):
+    try:
+        subprocess.run(["notify-send", "-a", "pinpoint", "-t", "2500", *(["-i", icon] if icon else []),
+                        title, body], timeout=2)
+    except Exception:
+        pass
+
+
+# ---------- overlay ----------
+
+CSS = b"""
+window.pinpoint { background: transparent; }
+.note {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background-color: rgba(28, 28, 32, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  font-family: "SF Pro Text", sans-serif;
+  font-size: 14px;
+  color: #f5f5f7;
+}
+.note textview, .note textview text { background: transparent; color: #f5f5f7; caret-color: #ff2a6b; }
+.note .placeholder { color: rgba(245, 245, 247, 0.42); }
+.help {
+  padding: 8px 16px;
+  margin-bottom: 28px;
+  border-radius: 999px;
+  background-color: rgba(28, 28, 32, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  font-family: "SF Pro Text", sans-serif;
+  font-size: 13px;
+  color: rgba(245, 245, 247, 0.85);
+}
+"""
+
+NOTE_W = 300
+
+
+def overlay(shot, mon):
+    """Show the frozen screen; return [(shape, note)], empty if cancelled."""
+    # Must be loaded before libwayland-client, which GTK pulls in.
+    ctypes.CDLL(LAYER_LIB, mode=ctypes.RTLD_GLOBAL)
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Graphene", "1.0")
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Graphene, Gtk
+    from gi.repository import Gtk4LayerShell as LayerShell
+
+    Gtk.init()
+    shot.finish()               # grim has been running while GTK loaded
+    display = Gdk.Display.get_default()
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    texture = Gdk.MemoryTexture.new(shot.width, shot.height, Gdk.MemoryFormat.R8G8B8,
+                                    GLib.Bytes.new(shot.pixels), shot.width * 3)
+    loop = GLib.MainLoop()
+    pins = []                       # [{"shape": (x, y, w, h), "note": str}]
+    state = {"current": None, "drag": None, "done": False}
+
+    def rect(x, y, w, h):
+        return Graphene.Rect().init(x, y, w, h)
+
+    class Canvas(Gtk.Widget):
+        def do_snapshot(self, snap):
+            w, h = self.get_width(), self.get_height()
+            snap.append_texture(texture, rect(0, 0, w, h))
+            shade = Gdk.RGBA()
+            shade.parse("rgba(0,0,0,0.16)")
+            snap.append_color(shade, rect(0, 0, w, h))
+            marks = [(i, p["shape"]) for i, p in enumerate(pins, 1)]
+            if state["drag"]:
+                marks.append((len(pins) + 1, state["drag"]))
+            for n, s in marks:
+                pad = 34
+                cr = snap.append_cairo(rect(s[0] - pad, s[1] - pad, s[2] + 2 * pad, s[3] + 2 * pad))
+                draw_mark(cr, n, s, 1.0, (w, h))
+
+    win = Gtk.Window()
+    win.add_css_class("pinpoint")
+    LayerShell.init_for_window(win)
+    LayerShell.set_namespace(win, "pinpoint")
+    LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+    LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+    LayerShell.set_exclusive_zone(win, -1)
+    for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+        LayerShell.set_anchor(win, edge, True)
+    monitors = display.get_monitors()
+    for i in range(monitors.get_n_items()):
+        if monitors.get_item(i).get_connector() == mon["name"]:
+            LayerShell.set_monitor(win, monitors.get_item(i))
+
+    canvas = Canvas(hexpand=True, vexpand=True)
+    canvas.set_cursor(Gdk.Cursor.new_from_name("crosshair"))
+    root = Gtk.Overlay(child=canvas)
+    win.set_child(root)
+
+    view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+    buf = view.get_buffer()
+    scroller = Gtk.ScrolledWindow(child=view, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                  propagate_natural_height=True, max_content_height=180)
+    scroller.set_size_request(NOTE_W, -1)
+    hint = Gtk.Label(label="What's wrong here?", halign=Gtk.Align.START, valign=Gtk.Align.START,
+                     can_target=False)
+    hint.add_css_class("placeholder")
+    inner = Gtk.Overlay(child=scroller)
+    inner.add_overlay(hint)
+    note = Gtk.Box(halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
+    note.add_css_class("note")
+    note.append(inner)
+    root.add_overlay(note)
+
+    bar = Gtk.Label(label="Click or drag to mark    ·    Enter  copy    ·    Shift+Enter  new line    ·    Esc  cancel",
+                    halign=Gtk.Align.CENTER, valign=Gtk.Align.END, can_target=False)
+    bar.add_css_class("help")
+    root.add_overlay(bar)
+
+    def text():
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+    buf.connect("changed", lambda *_: hint.set_visible(buf.get_char_count() == 0))
+
+    def store():
+        if state["current"] is not None:
+            state["current"]["note"] = text().strip()
+
+    def edit(pin):
+        state["current"] = pin
+        x, y, w, h = pin["shape"]
+        cw, ch = canvas.get_width(), canvas.get_height()
+        full = NOTE_W + 26
+        left = x + w + 22 if x + w + 22 + full < cw else x - 22 - full
+        if left < 8:                # a wide box: put the note under it
+            left, y = min(max(8, x), cw - full - 8), y + h + 14
+        note.set_margin_start(round(min(max(8, left), cw - full - 8)))
+        note.set_margin_top(round(min(max(8, y - 12), ch - 210)))
+        buf.set_text(pin["note"])
+        note.set_visible(True)
+        view.grab_focus()
+        canvas.queue_draw()
+
+    def pin_near(x, y):
+        for p in reversed(pins):
+            bx, by = badge_centre(p["shape"], 1.0, (canvas.get_width(), canvas.get_height()))
+            if math.hypot(x - bx, y - by) < 15:
+                return p
+        return None
+
+    def box(g, dx, dy):
+        _, x, y = g.get_start_point()
+        w, h = canvas.get_width(), canvas.get_height()
+        if math.hypot(dx, dy) < CLICK_SLOP:
+            return (x, y, 0, 0)
+        xa, xb = sorted((x, min(max(0, x + dx), w)))
+        ya, yb = sorted((y, min(max(0, y + dy), h)))
+        return (xa, ya, xb - xa, yb - ya)
+
+    def on_drag(g, dx, dy):
+        s = box(g, dx, dy)
+        state["drag"] = s if s[2] or s[3] else None
+        canvas.queue_draw()
+
+    def on_release(g, dx, dy):
+        state["drag"] = None
+        store()
+        shape = box(g, dx, dy)
+        hit = pin_near(*shape[:2]) if not (shape[2] or shape[3]) else None
+        if hit:
+            return edit(hit)
+        cur = state["current"]
+        if cur is not None and not cur["note"]:
+            cur["shape"] = shape    # nothing typed yet: move the mark
+            return edit(cur)
+        pins.append({"shape": shape, "note": ""})
+        edit(pins[-1])
+
+    drag = Gtk.GestureDrag(button=1)
+    drag.connect("drag-update", on_drag)
+    drag.connect("drag-end", on_release)
+    canvas.add_controller(drag)
+
+    def on_key(_c, key, _code, mods):
+        if key == Gdk.KEY_Escape:
+            if state["current"] is not None:
+                pins.remove(state["current"])
+                state["current"] = None
+                note.set_visible(False)
+                canvas.queue_draw()
+            else:
+                loop.quit()
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not mods & Gdk.ModifierType.SHIFT_MASK:
+            if pins:
+                store()
+                state["done"] = True
+                loop.quit()
+            return True
+        return False
+
+    keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", on_key)
+    win.add_controller(keys)
+    win.connect("close-request", lambda *_: loop.quit())
+    if os.environ.get("PINPOINT_TRACE"):
+        ticks = int(open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19])
+        born = ticks / os.sysconf("SC_CLK_TCK")
+        win.connect("map", lambda *_: print(
+            f"on screen after {(time.clock_gettime(time.CLOCK_BOOTTIME) - born) * 1000:.0f} ms",
+            file=sys.stderr, flush=True))
+    win.present()
+    loop.run()
+    win.destroy()
+    display.flush()
+    return [(p["shape"], p["note"]) for p in pins] if state["done"] else []
+
+
+def main():
+    lock = open(os.path.join(RUNTIME, "pinpoint.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                    # already open
+    try:
+        mon = focused_monitor()
+        shot = Shot(mon["name"])
+        wins = visible_windows(mon)
+        device = device_for(wins)
+        pins = overlay(shot, mon)
+        if not pins:
+            return 0
+        image, path, text = build(shot.image(), mon, wins, device, pins)
+        deliver(image, path, text)
+        n = len(pins)
+        notify("Copied", f"{n} note{'s' * (n > 1)} and a screenshot. Paste into any Claude session.", path)
+        return 0
+    except Exception as e:
+        notify("pinpoint failed", str(e) or type(e).__name__)
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())
