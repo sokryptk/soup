@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# sn — snapshot a Hyprland workspace's kitty windows and restore them.
+#
+#   sn save [workspace] [name]   record windows (default: current workspace, name = ws<N>)
+#   sn restore [name]            reopen them on the same workspace
+#   sn list | show <name>
+#
+# Per window it records the shell cwd and the foreground command. Claude Code
+# sessions are restored with `claude --resume <sessionId>` (from ~/.claude/sessions/<pid>.json);
+# other commands are printed in the new terminal instead of being re-run.
+set -euo pipefail
+
+dir="${XDG_DATA_HOME:-$HOME/.local/share}/sn"
+mkdir -p "$dir"
+
+shell_of() { # first non-kitten child of a kitty pid
+	for c in $(pgrep -P "$1"); do
+		[[ "$(tr '\0' ' ' </proc/$c/cmdline)" == *kitten* ]] && continue
+		echo "$c"; return
+	done
+}
+
+save() {
+	local ws="${1:-$(hyprctl activeworkspace -j | jq .id)}"
+	local name="${2:-ws$ws}"
+	local out="$dir/$name.json"
+	hyprctl clients -j | jq -c --argjson ws "$ws" \
+		'[.[] | select(.workspace.id==$ws)] | sort_by(.at[1], .at[0]) | .[]' |
+	while read -r win; do
+		local class pid sh cwd fg="" fgcmd="" session=""
+		class=$(jq -r .class <<<"$win"); pid=$(jq -r .pid <<<"$win")
+		if [[ "$class" != kitty ]]; then
+			jq -n --argjson w "$win" '{class:$w.class, title:$w.title, at:$w.at, size:$w.size, floating:$w.floating}'
+			continue
+		fi
+		sh=$(shell_of "$pid"); [[ -z "$sh" ]] && continue
+		cwd=$(readlink "/proc/$sh/cwd")
+		fg=$(pgrep -P "$sh" | head -1 || true)
+		if [[ -n "$fg" ]]; then
+			cwd=$(readlink "/proc/$fg/cwd")
+			fgcmd=$(tr '\0' ' ' </proc/$fg/cmdline | sed 's/ $//')
+			[[ -f "$HOME/.claude/sessions/$fg.json" ]] && session=$(jq -r .sessionId "$HOME/.claude/sessions/$fg.json")
+		fi
+		jq -n --argjson w "$win" --arg cwd "$cwd" --arg cmd "$fgcmd" --arg session "$session" \
+			'{class:$w.class, title:$w.title, at:$w.at, size:$w.size, floating:$w.floating,
+			  cwd:$cwd, cmd:$cmd, session:$session}'
+	done | jq -s --argjson ws "$ws" '{workspace:$ws, saved:(now|todate), windows:.}' >"$out"
+	echo "saved $(jq '.windows|length' "$out") windows from workspace $ws -> $out"
+	jq -r '.windows[] | "  \(.cwd // "-")  \(if .session != "" then "claude \(.session)" else .cmd // .class end)  \(.title)"' "$out"
+}
+
+dispatch() { # Hyprland's Lua config: dispatchers are Lua expressions; fail loudly instead of silently
+	local r; r=$(hyprctl dispatch "$1" 2>&1) || true
+	[[ "$r" == ok ]] || { echo "hyprctl dispatch failed: $1"$'\n'"$r" >&2; exit 1; }
+}
+
+restore() {
+	local name="${1:-ws$(hyprctl activeworkspace -j | jq .id)}"
+	local f="$dir/$name.json"
+	[[ -f "$f" ]] || { echo "no snapshot $f" >&2; exit 1; }
+	local ws live=" "; ws=$(jq .workspace "$f")
+	for s in "$HOME"/.claude/sessions/*.json; do # sessions still running, so we don't open them twice
+		[[ -f "$s" ]] && kill -0 "$(basename "$s" .json)" 2>/dev/null && live+="$(jq -r .sessionId "$s") "
+	done
+	dispatch "hl.dsp.focus({ workspace = $ws })"
+	jq -c '.windows[]' "$f" | while read -r w; do
+		local class cwd cmd session init flags
+		class=$(jq -r .class <<<"$w"); cwd=$(jq -r '.cwd // empty' <<<"$w")
+		cmd=$(jq -r '.cmd // empty' <<<"$w"); session=$(jq -r '.session // empty' <<<"$w")
+		if [[ "$class" != kitty ]]; then
+			echo "skip non-terminal window: $class ($(jq -r .title <<<"$w"))"; continue
+		fi
+		if [[ -n "$session" && "$live" == *" $session "* ]]; then
+			echo "skip already running: claude $session"; continue
+		elif [[ -n "$session" ]]; then
+			flags=""; [[ "$cmd" == *--dangerously-skip-permissions* ]] && flags=" --dangerously-skip-permissions"
+			init="claude$flags --resume $session"
+		elif [[ -n "$cmd" ]]; then
+			init="echo 'was running: $(sed "s/'/\\\\'/g" <<<"$cmd")'"
+		else
+			init="true"
+		fi
+		dispatch "hl.dsp.exec_cmd([==[kitty --directory '$cwd' fish -C \"$init\"]==], { workspace = \"$ws silent\" })"
+		sleep 0.6 # keep spawn order stable so dwindle tiles them in the same sequence
+	done
+	echo "restored $name on workspace $ws"
+}
+
+notify() { # run save/restore, echo its output and show it as a desktop notification
+	local title="$1"; shift
+	local out rc=0
+	out=$("$@" 2>&1) || rc=$?
+	echo "$out"
+	if (( rc == 0 )); then
+		notify-send -a sn "$title" "$out" || true
+	else
+		notify-send -a sn -u critical "$title failed" "$out" || true
+	fi
+	return $rc
+}
+
+case "${1:-}" in
+	save) shift; notify "Workspace saved" save "$@" ;;
+	restore) shift; notify "Workspace restored" restore "$@" ;;
+	list) ls -1 "$dir" | sed 's/\.json$//' ;;
+	show) jq . "$dir/$2.json" ;;
+	*) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
